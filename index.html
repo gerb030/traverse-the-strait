@@ -1,0 +1,1387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Traverse the Strait</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap');
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #111;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    font-family: 'Press Start 2P', monospace;
+    overflow: hidden;
+  }
+  #game-wrapper {
+    position: relative;
+    border: 4px solid #555;
+    border-radius: 18px;
+    overflow: hidden;
+    box-shadow:
+      0 0 40px rgba(100,255,100,0.15),
+      inset 0 0 80px rgba(0,0,0,0.4);
+  }
+  #gameCanvas {
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+  /* Scanline overlay */
+  #scanlines {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    background: repeating-linear-gradient(
+      0deg,
+      transparent,
+      transparent 2px,
+      rgba(0,0,0,0.15) 2px,
+      rgba(0,0,0,0.15) 4px
+    );
+    pointer-events: none;
+    z-index: 10;
+  }
+  /* CRT vignette */
+  #crt-overlay {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    background: radial-gradient(ellipse at center, transparent 60%, rgba(0,0,0,0.5) 100%);
+    pointer-events: none;
+    z-index: 11;
+  }
+</style>
+</head>
+<body>
+<div id="game-wrapper">
+  <canvas id="gameCanvas"></canvas>
+  <div id="scanlines"></div>
+  <div id="crt-overlay"></div>
+</div>
+
+<script>
+// ============================================================
+// CONFIGURATION - Tweak these values to adjust gameplay
+// ============================================================
+const CONFIG = {
+  // Ship speeds (pixels per frame at 60fps)
+  shipBaseSpeed: 1.4,
+  shipSpeedMultipliers: {
+    slow: 1.0,
+    medium: 1.3,
+    fast: 1.7
+  },
+
+  // Ship oil capacity (barrels)
+  shipBarrels: {
+    slow: 2000000,
+    medium: 1000000,
+    fast: 500000
+  },
+
+  // Price per barrel
+  pricePerBarrel: 80,
+  // Environmental damage cost per barrel lost
+  envDamagePerBarrel: 200,
+
+  // Oil lost per shell hit (fraction of total capacity)
+  oilLostPerHit: 0.05,
+
+  // Day difficulty settings: [shellingChance, mineChance, mineSinks, friendlyFire]
+  // Chances are per-ship per check interval
+  daySettings: {
+    1: { shelling: 0.00, mines: 0.00, mineSinks: false, friendlyFire: false, headline: "THE STRAIT IS OPEN.\nSMOOTH SAILING AHEAD." },
+    2: { shelling: 0.05, mines: 0.00, mineSinks: false, friendlyFire: true,  headline: "US ATTACKS IRAN!\nRISK OF FRIENDLY FIRE." },
+    3: { shelling: 0.10, mines: 0.00, mineSinks: false, friendlyFire: false, headline: "IRAN IS SHELLING\nPASSING SHIPS!" },
+    4: { shelling: 0.20, mines: 0.01, mineSinks: false, friendlyFire: false, headline: "IRAN SHELLS SHIPS!\nMINES DETECTED IN STRAIT." },
+    5: { shelling: 0.20, mines: 0.02, mineSinks: true,  friendlyFire: false, headline: "MINES ARE LETHAL!\nSHIPS WILL SINK ON CONTACT." },
+    6: { shelling: 0.30, mines: 0.05, mineSinks: true,  friendlyFire: false, headline: "MORE MINES DEPLOYED!\nSHELLING INTENSIFIES." },
+    7: { shelling: 0.40, mines: 0.10, mineSinks: true,  friendlyFire: false, headline: "MAXIMUM DANGER!\nFINAL DAY. GOOD LUCK." }
+  },
+
+  // Hazard check interval in frames (60 = once per second)
+  hazardCheckInterval: 90,
+
+  // Number of ships per day
+  shipsPerDay: 6,
+
+  // Total days
+  totalDays: 7,
+
+  // Finish line (fraction of canvas width from left)
+  finishLine: 0.80,
+
+  // Starting money
+  startingMoney: 0,
+
+  // Ship spacing when queued (pixels between ships)
+  shipSpacing: 60,
+
+  // Explosion duration in frames
+  explosionDuration: 40,
+
+  // Smoke particle count per damaged ship
+  smokeParticles: 8,
+
+  // Missile speed
+  missileSpeed: 5,
+};
+
+// ============================================================
+// GAME CODE
+// ============================================================
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// Canvas size
+const GAME_W = 1200;
+const GAME_H = 800;
+const HUD_H = 48;
+const TOTAL_H = GAME_H + HUD_H;
+canvas.width = GAME_W;
+canvas.height = TOTAL_H;
+
+// Scale wrapper
+const wrapper = document.getElementById('game-wrapper');
+function resizeGame() {
+  const scale = Math.min(window.innerWidth / GAME_W, window.innerHeight / TOTAL_H) * 0.95;
+  wrapper.style.width = (GAME_W * scale) + 'px';
+  wrapper.style.height = (TOTAL_H * scale) + 'px';
+  canvas.style.width = (GAME_W * scale) + 'px';
+  canvas.style.height = (TOTAL_H * scale) + 'px';
+}
+window.addEventListener('resize', resizeGame);
+resizeGame();
+
+// ---- Asset Loading ----
+const images = {};
+const imageFiles = {
+  map: 'images/map.png',
+  tankerSlow: 'images/tanker-slow.png',
+  tankerMedium: 'images/tanker-medium.png',
+  tankerFast: 'images/tanker-fast.png',
+  explosion: 'images/explosion.png',
+  missile: 'images/missile.png',
+  mine: 'images/mine.png'
+};
+
+let assetsLoaded = 0;
+const totalAssets = Object.keys(imageFiles).length;
+
+function loadAssets(callback) {
+  for (const [key, src] of Object.entries(imageFiles)) {
+    const img = new Image();
+    img.onload = () => {
+      assetsLoaded++;
+      if (assetsLoaded >= totalAssets) callback();
+    };
+    img.onerror = () => {
+      console.error('Failed to load:', src);
+      assetsLoaded++;
+      if (assetsLoaded >= totalAssets) callback();
+    };
+    img.src = src;
+    images[key] = img;
+  }
+}
+
+// ---- Water Boundaries (polygon-based, no pixel sampling) ----
+// Traced from images/map.png at 1200x800 canvas scale.
+//
+// Upper coastline (Iran) - hand-traced in waypoint editor
+const COAST_UPPER = [
+  {x: 0, y: 175}, {x: 61, y: 186}, {x: 101, y: 184}, {x: 170, y: 179},
+  {x: 217, y: 205}, {x: 283, y: 231}, {x: 337, y: 211}, {x: 370, y: 193},
+  {x: 414, y: 215}, {x: 461, y: 213}, {x: 488, y: 198}, {x: 518, y: 188},
+  {x: 530, y: 182}, {x: 566, y: 201}, {x: 580, y: 180}, {x: 604, y: 178},
+  {x: 630, y: 168}, {x: 660, y: 160}, {x: 685, y: 162}, {x: 750, y: 162},
+  {x: 800, y: 175}, {x: 847, y: 211}, {x: 843, y: 238}, {x: 864, y: 315},
+  {x: 903, y: 366}, {x: 1015, y: 386}, {x: 1097, y: 406}, {x: 1199, y: 413}
+];
+
+// Lower coastline (UAE/Musandam/Oman) - hand-traced in waypoint editor
+const COAST_LOWER = [
+  {x: 1, y: 683}, {x: 73, y: 645}, {x: 120, y: 665}, {x: 170, y: 620},
+  {x: 241, y: 580}, {x: 291, y: 551}, {x: 317, y: 542}, {x: 357, y: 514},
+  {x: 384, y: 497}, {x: 406, y: 479}, {x: 421, y: 466}, {x: 444, y: 448},
+  {x: 461, y: 434}, {x: 469, y: 398}, {x: 482, y: 381}, {x: 502, y: 365},
+  {x: 516, y: 376}, {x: 530, y: 381}, {x: 547, y: 374}, {x: 574, y: 361},
+  {x: 590, y: 345}, {x: 603, y: 326}, {x: 623, y: 292}, {x: 648, y: 262},
+  {x: 687, y: 240}, {x: 723, y: 243}, {x: 718, y: 283}, {x: 696, y: 332},
+  {x: 669, y: 384}, {x: 681, y: 403}, {x: 680, y: 455}, {x: 685, y: 519},
+  {x: 708, y: 566}, {x: 735, y: 605}, {x: 802, y: 670}, {x: 920, y: 741},
+  {x: 1101, y: 765}, {x: 1200, y: 770}
+];
+
+function getCoastY(coastPoints, x) {
+  if (x <= coastPoints[0].x) return coastPoints[0].y;
+  if (x >= coastPoints[coastPoints.length-1].x) return coastPoints[coastPoints.length-1].y;
+  for (let i = 0; i < coastPoints.length - 1; i++) {
+    if (x >= coastPoints[i].x && x <= coastPoints[i+1].x) {
+      const t = (x - coastPoints[i].x) / (coastPoints[i+1].x - coastPoints[i].x);
+      return coastPoints[i].y + t * (coastPoints[i+1].y - coastPoints[i].y);
+    }
+  }
+  return coastPoints[coastPoints.length - 1].y;
+}
+
+function isInWaterBounds(x, y) {
+  const upperY = getCoastY(COAST_UPPER, x);
+  const lowerY = getCoastY(COAST_LOWER, x);
+  return y > upperY + 15 && y < lowerY - 15;
+}
+
+// ---- Navigation Path ----
+// Ships travel left-to-right: through the Persian Gulf, curve UP through the narrow
+// strait between Iran and the Musandam peninsula tip, then curve back DOWN into
+// the Gulf of Oman toward the checkered flag.
+const WAYPOINTS = [
+  {x: -80, y: 400}, {x: 50, y: 360}, {x: 126, y: 353}, {x: 191, y: 330},
+  {x: 257, y: 313}, {x: 317, y: 305}, {x: 384, y: 314}, {x: 446, y: 304},
+  {x: 506, y: 288}, {x: 562, y: 269}, {x: 599, y: 240}, {x: 646, y: 215},
+  {x: 683, y: 212}, {x: 734, y: 209}, {x: 767, y: 217}, {x: 781, y: 244},
+  {x: 786, y: 280}, {x: 803, y: 329}, {x: 826, y: 380}, {x: 858, y: 426},
+  {x: 897, y: 460}, {x: 944, y: 495}, {x: 1010, y: 520}, {x: 1100, y: 545},
+  {x: 1300, y: 560}
+];
+
+function getPositionOnPath(t) {
+  // t is 0..1 along the entire path
+  const totalSegments = WAYPOINTS.length - 1;
+  const segFloat = t * totalSegments;
+  const seg = Math.floor(segFloat);
+  const segT = segFloat - seg;
+
+  if (seg >= totalSegments) return { x: WAYPOINTS[totalSegments].x, y: WAYPOINTS[totalSegments].y };
+  if (seg < 0) return { x: WAYPOINTS[0].x, y: WAYPOINTS[0].y };
+
+  const p0 = WAYPOINTS[seg];
+  const p1 = WAYPOINTS[seg + 1];
+  return {
+    x: p0.x + (p1.x - p0.x) * segT,
+    y: p0.y + (p1.y - p0.y) * segT
+  };
+}
+
+// Total path length for speed calculations
+function getPathLength() {
+  let len = 0;
+  for (let i = 1; i < WAYPOINTS.length; i++) {
+    const dx = WAYPOINTS[i].x - WAYPOINTS[i-1].x;
+    const dy = WAYPOINTS[i].y - WAYPOINTS[i-1].y;
+    len += Math.sqrt(dx*dx + dy*dy);
+  }
+  return len;
+}
+
+// ---- Game State ----
+let gameState = 'LOADING'; // LOADING, MENU, DAY_ANNOUNCE, SHIP_SELECT, SAILING, DAY_TALLY, GAME_OVER, VICTORY
+let currentDay = 1;
+let totalMoney = CONFIG.startingMoney;
+let ships = [];
+let selectedOrder = [];
+let missiles = [];
+let explosions = [];
+let mineExplosions = [];
+let smokeEffects = [];
+let frameCount = 0;
+let dayFrameCount = 0;
+let tallyState = null;
+let announceTimer = 0;
+let menuBlinkTimer = 0;
+let waterShimmerOffset = 0;
+
+// Day results tracking
+let dayOilDelivered = 0;
+let dayOilLost = 0;
+let dayShipsSunk = 0;
+let dayBarrelsToCompensate = 0;
+
+// ---- Ship Class ----
+class Ship {
+  constructor(type, index) {
+    this.type = type;
+    this.index = index;
+    this.order = -1; // Selection order (-1 = not selected)
+    this.pathT = 0; // 0..1 along path
+    this.x = 0;
+    this.y = 0;
+    this.w = 80;
+    this.h = 24;
+    this.speed = CONFIG.shipBaseSpeed * CONFIG.shipSpeedMultipliers[type];
+    this.maxBarrels = CONFIG.shipBarrels[type];
+    this.currentBarrels = this.maxBarrels;
+    this.alive = true;
+    this.sinking = false;
+    this.sinkTimer = 0;
+    this.finished = false;
+    this.moving = false;
+    this.hits = 0;
+    this.yOffset = 0; // Vertical offset for lane separation
+    this.smokeParticles = [];
+    this.startDelay = 0;
+    this.dockIndex = 0;
+    this.damaged = false;
+
+    // Set ship dimensions based on type
+    switch(type) {
+      case 'slow':
+        this.w = 90; this.h = 26;
+        this.img = images.tankerSlow;
+        break;
+      case 'medium':
+        this.w = 78; this.h = 22;
+        this.img = images.tankerMedium;
+        break;
+      case 'fast':
+        this.w = 65; this.h = 18;
+        this.img = images.tankerFast;
+        break;
+    }
+  }
+
+  getLabel() {
+    switch(this.type) {
+      case 'slow': return 'SLOW 2M BBL';
+      case 'medium': return 'MED 1M BBL';
+      case 'fast': return 'FAST 500K BBL';
+    }
+  }
+
+  updateSmoke() {
+    if (this.damaged && this.alive && !this.sinking) {
+      // Add new smoke particles
+      if (frameCount % 4 === 0) {
+        for (let i = 0; i < 2; i++) {
+          this.smokeParticles.push({
+            x: this.x + this.w * 0.3 + Math.random() * this.w * 0.4,
+            y: this.y - 2,
+            vx: (Math.random() - 0.5) * 0.5,
+            vy: -0.5 - Math.random() * 1.5,
+            life: 40 + Math.random() * 30,
+            maxLife: 40 + Math.random() * 30,
+            size: 3 + Math.random() * 5
+          });
+        }
+      }
+    }
+
+    // Update existing particles
+    for (let i = this.smokeParticles.length - 1; i >= 0; i--) {
+      const p = this.smokeParticles[i];
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy -= 0.02; // Slow rise
+      p.life--;
+      p.size += 0.1;
+      if (p.life <= 0) {
+        this.smokeParticles.splice(i, 1);
+      }
+    }
+  }
+
+  drawSmoke(ctx) {
+    for (const p of this.smokeParticles) {
+      const alpha = (p.life / p.maxLife) * 0.6;
+      const gray = 80 + Math.floor((1 - p.life / p.maxLife) * 100);
+      ctx.fillStyle = `rgba(${gray},${gray},${gray},${alpha})`;
+      ctx.fillRect(Math.floor(p.x), Math.floor(p.y), Math.ceil(p.size), Math.ceil(p.size));
+    }
+  }
+}
+
+// ---- Explosion Class ----
+class Explosion {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+    this.timer = CONFIG.explosionDuration;
+    this.maxTimer = CONFIG.explosionDuration;
+    this.size = 60;
+  }
+}
+
+// ---- Mine Explosion Effect ----
+class MineExplosion {
+  constructor(x, y) {
+    this.x = x;
+    this.y = y;
+    this.timer = 120; // Lasts longer than regular explosion
+    this.maxTimer = 120;
+    this.mineSize = 48;
+    this.particles = [];
+    // Create exclamation mark particles flying outward
+    for (let i = 0; i < 12; i++) {
+      const angle = (Math.PI * 2 * i) / 12 + (Math.random() - 0.5) * 0.3;
+      const speed = 1.5 + Math.random() * 2.5;
+      this.particles.push({
+        x: 0, y: 0,
+        vx: Math.cos(angle) * speed,
+        vy: Math.sin(angle) * speed - 1,
+        rot: (Math.random() - 0.5) * 0.5,
+        scale: 0.8 + Math.random() * 0.6,
+        life: 60 + Math.random() * 40,
+        maxLife: 60 + Math.random() * 40,
+      });
+    }
+  }
+}
+
+// ---- Missile Class ----
+class Missile {
+  constructor(startX, startY, targetShip, fromBottom) {
+    this.x = startX;
+    this.y = startY;
+    this.targetShip = targetShip;
+    this.speed = CONFIG.missileSpeed;
+    this.alive = true;
+    this.fromBottom = fromBottom || false;
+    this.angle = 0;
+  }
+
+  update() {
+    if (!this.targetShip.alive || this.targetShip.finished) { this.alive = false; return; }
+    const tx = this.targetShip.x + this.targetShip.w / 2;
+    const ty = this.targetShip.y + this.targetShip.h / 2;
+    const dx = tx - this.x;
+    const dy = ty - this.y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    this.angle = Math.atan2(dy, dx);
+
+    if (dist < 15) {
+      // Hit!
+      this.alive = false;
+      applyShellHit(this.targetShip);
+      explosions.push(new Explosion(tx, ty));
+    } else {
+      this.x += (dx / dist) * this.speed;
+      this.y += (dy / dist) * this.speed;
+    }
+  }
+}
+
+// ---- Game Logic Functions ----
+
+function applyShellHit(ship) {
+  if (!ship.alive || ship.finished) return;
+  ship.hits++;
+  ship.damaged = true;
+  const lost = Math.floor(ship.maxBarrels * CONFIG.oilLostPerHit);
+  ship.currentBarrels = Math.max(0, ship.currentBarrels - lost);
+  dayOilLost += lost;
+
+  if (ship.currentBarrels <= 0) {
+    sinkShip(ship);
+  }
+}
+
+function sinkShip(ship) {
+  ship.sinking = true;
+  ship.alive = false;
+  ship.sinkTimer = 120;
+  dayShipsSunk++;
+  dayBarrelsToCompensate += ship.maxBarrels;
+  explosions.push(new Explosion(ship.x + ship.w/2, ship.y + ship.h/2));
+}
+
+function applyMineHit(ship) {
+  if (!ship.alive || ship.finished) return;
+  const settings = CONFIG.daySettings[currentDay];
+  const mx = ship.x + ship.w/2;
+  const my = ship.y + ship.h/2;
+  // Mines always sink the ship
+  dayOilLost += ship.currentBarrels;
+  ship.currentBarrels = 0;
+  sinkShip(ship);
+  explosions.push(new Explosion(mx, my));
+  mineExplosions.push(new MineExplosion(mx, my));
+}
+
+function initDay() {
+  ships = [];
+  selectedOrder = [];
+  missiles = [];
+  explosions = [];
+  mineExplosions = [];
+  smokeEffects = [];
+  dayFrameCount = 0;
+  dayOilDelivered = 0;
+  dayOilLost = 0;
+  dayShipsSunk = 0;
+  dayBarrelsToCompensate = 0;
+
+  // Create 6 ships: 2 slow, 2 medium, 2 fast
+  const types = ['slow', 'slow', 'medium', 'medium', 'fast', 'fast'];
+  // Shuffle
+  for (let i = types.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [types[i], types[j]] = [types[j], types[i]];
+  }
+
+  for (let i = 0; i < CONFIG.shipsPerDay; i++) {
+    const ship = new Ship(types[i], i);
+    // Position in selection area (left side)
+    ship.x = 30;
+    ship.y = 100 + i * 80;
+    ships.push(ship);
+  }
+}
+
+function startSailing() {
+  // Assign path offsets based on order
+  const orderedShips = ships.filter(s => s.order >= 0).sort((a, b) => a.order - b.order);
+
+  orderedShips.forEach((ship, idx) => {
+    ship.moving = true;
+    ship.pathT = 0;
+    ship.startDelay = idx * 60; // Each following ship waits 1 second (60 frames) longer
+    ship.yOffset = (idx - (orderedShips.length-1)/2) * 2; // Minimal spread - strait is very narrow
+    // Hide off-screen until start delay expires
+    ship.x = -200;
+    ship.y = -200;
+  });
+}
+
+function updateSailing() {
+  dayFrameCount++;
+  const pathLen = getPathLength();
+  const movingShips = ships.filter(s => s.order >= 0 && !s.finished && s.alive).sort((a, b) => a.order - b.order);
+
+  // Move ships that are still in transit
+  for (let i = 0; i < movingShips.length; i++) {
+    const ship = movingShips[i];
+
+    // Wait for start delay
+    if (ship.startDelay > 0) {
+      ship.startDelay--;
+      continue;
+    }
+
+    let effectiveSpeed = ship.speed;
+
+    // Can't overtake the ship in front
+    if (i > 0) {
+      const shipAhead = movingShips[i - 1];
+      if (shipAhead.alive) {
+        const gap = shipAhead.pathT - ship.pathT;
+        const minGap = (ship.w + CONFIG.shipSpacing) / pathLen;
+        if (gap < minGap) {
+          effectiveSpeed = Math.min(effectiveSpeed, shipAhead.speed);
+          if (gap < minGap * 0.5) {
+            effectiveSpeed *= 0.5;
+          }
+        }
+      }
+    }
+
+    ship.pathT += (effectiveSpeed / pathLen);
+
+    if (ship.pathT >= 0 && ship.pathT <= 1) {
+      const pos = getPositionOnPath(ship.pathT);
+      ship.x = pos.x - ship.w / 2;
+      ship.y = pos.y - ship.h / 2 + ship.yOffset;
+
+      // Clamp to water bounds using coastline polygons
+      if (ship.x > 0 && ship.x < GAME_W) {
+        const shipCenterX = ship.x + ship.w / 2;
+        const upperLimit = getCoastY(COAST_UPPER, shipCenterX) + 25;
+        const lowerLimit = getCoastY(COAST_LOWER, shipCenterX) - 25;
+        if (ship.y < upperLimit) ship.y = upperLimit;
+        if (ship.y + ship.h > lowerLimit) ship.y = lowerLimit - ship.h;
+      }
+    }
+
+    // Check if ship passed finish line
+    if (ship.x > GAME_W * CONFIG.finishLine && !ship.finished && ship.alive) {
+      ship.finished = true;
+      ship.dockIndex = ships.filter(s => s.finished && s !== ship).length;
+      dayOilDelivered += ship.currentBarrels;
+    }
+
+    ship.updateSmoke();
+  }
+
+  // Update docked (finished) ships - separate loop so they always get updated
+  for (const ship of ships.filter(s => s.finished && s.alive)) {
+    const dockX = GAME_W * CONFIG.finishLine + 20;
+    const dockY = 400 + (ship.dockIndex || 0) * 36;
+    ship.x += (dockX - ship.x) * 0.08;
+    ship.y += (dockY - ship.y) * 0.08;
+    ship.updateSmoke();
+  }
+
+  // Update sinking ships
+  ships.filter(s => s.sinking).forEach(s => {
+    s.sinkTimer--;
+    s.y += 0.5;
+    s.updateSmoke();
+  });
+
+  // Hazard checks
+  if (dayFrameCount % CONFIG.hazardCheckInterval === 0) {
+    const settings = CONFIG.daySettings[currentDay];
+
+    for (const ship of movingShips) {
+      if (!ship.alive || ship.finished || ship.pathT < 0.05) continue;
+
+      // Shelling check
+      if (settings.shelling > 0 && Math.random() < settings.shelling) {
+        // Launch missile from Iran (top of map)
+        const fromBottom = settings.friendlyFire && Math.random() < 0.5;
+        const startX = ship.x + Math.random() * 200 - 100;
+        const startY = fromBottom ? GAME_H + 20 : -20;
+        missiles.push(new Missile(startX, startY, ship, fromBottom));
+      }
+
+      // Mine check
+      if (settings.mines > 0 && Math.random() < settings.mines) {
+        applyMineHit(ship);
+      }
+    }
+  }
+
+  // Update missiles
+  for (let i = missiles.length - 1; i >= 0; i--) {
+    missiles[i].update();
+    if (!missiles[i].alive) missiles.splice(i, 1);
+  }
+
+  // Update explosions
+  for (let i = explosions.length - 1; i >= 0; i--) {
+    explosions[i].timer--;
+    if (explosions[i].timer <= 0) explosions.splice(i, 1);
+  }
+
+  // Update mine explosions
+  for (let i = mineExplosions.length - 1; i >= 0; i--) {
+    const me = mineExplosions[i];
+    me.timer--;
+    for (const p of me.particles) {
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += 0.02; // slight gravity
+      p.life--;
+    }
+    if (me.timer <= 0) mineExplosions.splice(i, 1);
+  }
+
+  // Check if all ships are done
+  // Only trigger tally when: no ships are still moving, no ships are waiting to deploy,
+  // no ships are sinking, and no projectiles/effects are active
+  const shipsWithOrder = ships.filter(s => s.order >= 0);
+  const anyWaiting = shipsWithOrder.some(s => s.startDelay > 0 && s.alive && !s.finished);
+  const anyMoving = shipsWithOrder.some(s => s.alive && !s.finished && s.startDelay <= 0);
+  const anySinking = ships.some(s => s.sinking && s.sinkTimer > 0);
+  const anyEffects = missiles.length > 0 || explosions.length > 0 || mineExplosions.length > 0;
+
+  if (gameState === 'SAILING' && shipsWithOrder.length > 0 && !anyWaiting && !anyMoving && !anySinking && !anyEffects && dayFrameCount > 120) {
+    startTally();
+  }
+}
+
+function startTally() {
+  gameState = 'DAY_TALLY';
+  const revenue = dayOilDelivered * CONFIG.pricePerBarrel;
+  const damages = (dayOilLost + dayBarrelsToCompensate) * CONFIG.envDamagePerBarrel;
+
+  tallyState = {
+    phase: 'revenue', // revenue, damages, result
+    revenue: revenue,
+    damages: damages,
+    displayRevenue: 0,
+    displayDamages: 0,
+    timer: 0,
+    revenueTarget: revenue,
+    damagesTarget: damages,
+  };
+}
+
+function updateTally() {
+  tallyState.timer++;
+
+  if (tallyState.phase === 'revenue') {
+    tallyState.displayRevenue += tallyState.revenueTarget / 90;
+    if (tallyState.displayRevenue >= tallyState.revenueTarget) {
+      tallyState.displayRevenue = tallyState.revenueTarget;
+      if (tallyState.timer > 120) {
+        tallyState.phase = 'damages';
+        tallyState.timer = 0;
+      }
+    }
+  } else if (tallyState.phase === 'damages') {
+    tallyState.displayDamages += tallyState.damagesTarget / 90;
+    if (tallyState.displayDamages >= tallyState.damagesTarget) {
+      tallyState.displayDamages = tallyState.damagesTarget;
+      if (tallyState.timer > 120) {
+        tallyState.phase = 'result';
+        tallyState.timer = 0;
+        totalMoney += tallyState.revenue - tallyState.damages;
+      }
+    }
+  } else if (tallyState.phase === 'result') {
+    // Wait for player to click continue
+    tallyState.ready = true;
+  }
+}
+
+// ---- Drawing Functions ----
+
+function drawText(text, x, y, size, color, align) {
+  ctx.save();
+  ctx.font = size + 'px "Press Start 2P", monospace';
+  ctx.fillStyle = color || '#fff';
+  ctx.textAlign = align || 'left';
+  ctx.textBaseline = 'top';
+
+  // Text shadow for readability
+  ctx.fillStyle = '#000';
+  ctx.fillText(text, x + 2, y + 2);
+  ctx.fillStyle = color || '#fff';
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+function drawMultilineText(text, x, y, size, color, align, lineHeight) {
+  const lines = text.split('\n');
+  const lh = lineHeight || (size + 6);
+  lines.forEach((line, i) => {
+    drawText(line, x, y + i * lh, size, color, align);
+  });
+}
+
+function formatMoney(amount) {
+  const neg = amount < 0;
+  const abs = Math.abs(Math.floor(amount));
+  const str = abs.toLocaleString('en-US');
+  return (neg ? '-$' : '$') + str;
+}
+
+// ---- Screen Drawing ----
+
+function drawMenu() {
+  // Draw map as background (darkened)
+  ctx.drawImage(images.map, 0, 0, GAME_W, GAME_H);
+  ctx.fillStyle = 'rgba(0,0,0,0.65)';
+  ctx.fillRect(0, 0, GAME_W, TOTAL_H);
+
+  // Title
+  drawText('TRAVERSE', GAME_W/2, 140, 36, '#4ae04a', 'center');
+  drawText('THE STRAIT', GAME_W/2, 190, 36, '#4ae04a', 'center');
+
+  // Subtitle
+  drawText('OF HORMUZ', GAME_W/2, 245, 18, '#7df67d', 'center');
+
+  // Ship icons
+  const shipTypes = [
+    { img: images.tankerSlow, label: 'SLOW TANKER  - 2M BARRELS', y: 320 },
+    { img: images.tankerMedium, label: 'MED TANKER   - 1M BARRELS', y: 370 },
+    { img: images.tankerFast, label: 'FAST TANKER  - 500K BARRELS', y: 420 },
+  ];
+
+  shipTypes.forEach(st => {
+    ctx.drawImage(st.img, 200, st.y - 8, 80, 24);
+    drawText(st.label, 300, st.y, 10, '#ccc', 'left');
+  });
+
+  // Instructions
+  drawText('GUIDE OIL TANKERS THROUGH', GAME_W/2, 490, 10, '#aaa', 'center');
+  drawText('THE DANGEROUS STRAIT OF HORMUZ', GAME_W/2, 510, 10, '#aaa', 'center');
+  drawText('SURVIVE 7 DAYS TO WIN', GAME_W/2, 540, 10, '#ff6', 'center');
+
+  // Blink "PRESS START"
+  menuBlinkTimer++;
+  if (Math.floor(menuBlinkTimer / 30) % 2 === 0) {
+    drawText('>>> CLICK TO START <<<', GAME_W/2, 620, 14, '#fff', 'center');
+  }
+
+  // HUD bar
+  ctx.fillStyle = '#111';
+  ctx.fillRect(0, GAME_H, GAME_W, HUD_H);
+  drawText('(C) 2026 TRAVERSE THE STRAIT', GAME_W/2, GAME_H + 16, 8, '#444', 'center');
+}
+
+function drawDayAnnounce() {
+  ctx.drawImage(images.map, 0, 0, GAME_W, GAME_H);
+  ctx.fillStyle = 'rgba(0,0,0,0.7)';
+  ctx.fillRect(0, 0, GAME_W, TOTAL_H);
+
+  announceTimer++;
+
+  // Day number with flash effect
+  const flash = Math.min(1, announceTimer / 30);
+  const dayColor = `rgb(${Math.floor(74 + 180 * (1-flash))},${Math.floor(224 * flash)},${Math.floor(74 * flash)})`;
+  drawText('DAY ' + currentDay, GAME_W/2, 200, 48, dayColor, 'center');
+
+  // Headline
+  if (announceTimer > 40) {
+    const settings = CONFIG.daySettings[currentDay];
+    drawMultilineText(settings.headline, GAME_W/2, 320, 14, '#ff6', 'center', 30);
+  }
+
+  // Continue prompt
+  if (announceTimer > 100) {
+    if (Math.floor(announceTimer / 25) % 2 === 0) {
+      drawText('CLICK TO CONTINUE', GAME_W/2, 500, 12, '#aaa', 'center');
+    }
+  }
+
+  drawHUD();
+}
+
+function drawShipSelect() {
+  // Draw map
+  ctx.drawImage(images.map, 0, 0, GAME_W, GAME_H);
+
+  // Semi-transparent left panel
+  ctx.fillStyle = 'rgba(0,0,0,0.80)';
+  ctx.fillRect(0, 0, 320, GAME_H);
+
+  drawText('SELECT ORDER', 160, 20, 12, '#4ae04a', 'center');
+  drawText('CLICK SHIPS 1-6', 160, 45, 8, '#7df67d', 'center');
+
+  // Draw ships in selection area
+  ships.forEach((ship, i) => {
+    const sy = 80 + i * 100;
+    const isSelected = ship.order >= 0;
+
+    // Ship background
+    ctx.fillStyle = isSelected ? 'rgba(74,224,74,0.15)' : 'rgba(50,50,80,0.4)';
+    ctx.fillRect(10, sy - 5, 300, 90);
+    ctx.strokeStyle = isSelected ? '#4ae04a' : '#555';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(10, sy - 5, 300, 90);
+
+    // Ship image
+    ctx.drawImage(ship.img, 30, sy + 10, ship.w, ship.h);
+
+    // Ship label
+    drawText(ship.getLabel(), 30, sy + 45, 8, '#ccc', 'left');
+
+    // Speed bar
+    const speedPct = CONFIG.shipSpeedMultipliers[ship.type];
+    const barW = 120;
+    ctx.fillStyle = '#333';
+    ctx.fillRect(140, sy + 50, barW, 8);
+    ctx.fillStyle = speedPct >= 1.5 ? '#4ae04a' : speedPct >= 1.25 ? '#e0e04a' : '#e08040';
+    ctx.fillRect(140, sy + 50, barW * (speedPct / 1.5), 8);
+    drawText('SPD', 140, sy + 62, 6, '#888', 'left');
+
+    // Order number
+    if (isSelected) {
+      ctx.fillStyle = '#4ae04a';
+      ctx.font = '24px "Press Start 2P", monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText((ship.order + 1).toString(), 295, sy + 20);
+    }
+
+    // Store clickable bounds
+    ship._selectBounds = { x: 10, y: sy - 5, w: 300, h: 90 };
+  });
+
+  // Start button (only if all selected)
+  if (selectedOrder.length >= 1) {
+    const bx = 60, by = GAME_H - 60, bw = 200, bh = 40;
+    const blink = Math.floor(frameCount / 20) % 2 === 0;
+    ctx.fillStyle = blink ? '#4ae04a' : '#2a8a2a';
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(bx, by, bw, bh);
+    drawText('START', bx + bw/2, by + 12, 14, '#000', 'center');
+    // Store button bounds
+    window._startBtnBounds = { x: bx, y: by, w: bw, h: bh };
+  } else {
+    window._startBtnBounds = null;
+  }
+
+  drawHUD();
+}
+
+function drawDebugOverlay() {
+  // Draw waypoint path
+  ctx.strokeStyle = 'rgba(255,255,0,0.8)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(WAYPOINTS[0].x, WAYPOINTS[0].y);
+  for (let i = 1; i < WAYPOINTS.length; i++) {
+    ctx.lineTo(WAYPOINTS[i].x, WAYPOINTS[i].y);
+  }
+  ctx.stroke();
+  // Draw waypoint dots
+  for (const wp of WAYPOINTS) {
+    ctx.fillStyle = '#ff0';
+    ctx.fillRect(wp.x - 3, wp.y - 3, 6, 6);
+  }
+  // Draw coast boundaries
+  ctx.strokeStyle = 'rgba(255,0,0,0.6)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(COAST_UPPER[0].x, COAST_UPPER[0].y);
+  for (const p of COAST_UPPER) ctx.lineTo(p.x, p.y);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(0,255,0,0.6)';
+  ctx.beginPath();
+  ctx.moveTo(COAST_LOWER[0].x, COAST_LOWER[0].y);
+  for (const p of COAST_LOWER) ctx.lineTo(p.x, p.y);
+  ctx.stroke();
+}
+
+function drawSailing() {
+  // Draw map
+  ctx.drawImage(images.map, 0, 0, GAME_W, GAME_H);
+
+  // Finish line indicator
+  const finX = GAME_W * CONFIG.finishLine;
+  ctx.strokeStyle = 'rgba(74,224,74,0.4)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([8, 8]);
+  ctx.beginPath();
+  ctx.moveTo(finX, 0);
+  ctx.lineTo(finX, GAME_H);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Water shimmer effect
+  waterShimmerOffset += 0.5;
+  ctx.fillStyle = 'rgba(30,60,120,0.06)';
+  for (let y = 0; y < GAME_H; y += 12) {
+    const offset = Math.sin((y + waterShimmerOffset) * 0.05) * 4;
+    ctx.fillRect(offset, y, GAME_W, 3);
+  }
+
+  // Draw ships (sorted by y for depth)
+  const sortedShips = [...ships].sort((a, b) => a.y - b.y);
+
+  for (const ship of sortedShips) {
+    if (ship.sinking) {
+      if (ship.sinkTimer <= 0) continue; // Fully sunk, don't draw
+      // Sinking animation
+      ctx.save();
+      const sinkProgress = 1 - (ship.sinkTimer / 120);
+      ctx.globalAlpha = Math.max(0, 1 - sinkProgress);
+      ctx.translate(ship.x + ship.w/2, ship.y + ship.h/2);
+      ctx.rotate(sinkProgress * 0.3);
+      ctx.drawImage(ship.img, -ship.w/2, -ship.h/2, ship.w, ship.h);
+      ctx.restore();
+      ship.drawSmoke(ctx);
+      continue;
+    }
+
+    if (!ship.alive) continue;
+    if (ship.pathT < 0) continue;
+
+    // Draw ship
+    ctx.drawImage(ship.img, ship.x, ship.y, ship.w, ship.h);
+
+    // Order number above ship
+    if (ship.order >= 0) {
+      drawText((ship.order + 1).toString(), ship.x + ship.w/2, ship.y - 16, 8, '#4ae04a', 'center');
+    }
+
+    // Health bar if damaged
+    if (ship.damaged) {
+      const hpPct = ship.currentBarrels / ship.maxBarrels;
+      const barW = ship.w;
+      const barH = 4;
+      const barY = ship.y - 8;
+      ctx.fillStyle = '#300';
+      ctx.fillRect(ship.x, barY, barW, barH);
+      ctx.fillStyle = hpPct > 0.5 ? '#4a4' : hpPct > 0.25 ? '#ea4' : '#e44';
+      ctx.fillRect(ship.x, barY, barW * hpPct, barH);
+    }
+
+    // Draw smoke
+    ship.drawSmoke(ctx);
+  }
+
+  // Draw missiles
+  for (const m of missiles) {
+    ctx.save();
+    ctx.translate(m.x, m.y);
+    ctx.rotate(m.angle - Math.PI / 2);
+    ctx.drawImage(images.missile, -8, -16, 16, 32);
+    ctx.restore();
+
+    // Missile trail
+    ctx.fillStyle = 'rgba(255,200,50,0.5)';
+    const trailX = m.x - Math.cos(m.angle) * 12;
+    const trailY = m.y - Math.sin(m.angle) * 12;
+    ctx.fillRect(trailX - 2, trailY - 2, 4 + Math.random() * 3, 4 + Math.random() * 3);
+  }
+
+  // Draw explosions
+  for (const e of explosions) {
+    const progress = 1 - (e.timer / e.maxTimer);
+    const scale = 0.5 + progress * 1.0;
+    const alpha = e.timer / e.maxTimer;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    const sz = e.size * scale;
+    ctx.drawImage(images.explosion, e.x - sz/2, e.y - sz/2, sz, sz);
+    ctx.restore();
+
+    // Screen flash on new explosion
+    if (e.timer > e.maxTimer - 3) {
+      ctx.fillStyle = 'rgba(255,200,100,0.15)';
+      ctx.fillRect(0, 0, GAME_W, GAME_H);
+    }
+  }
+
+  // Draw mine explosions
+  for (const me of mineExplosions) {
+    const progress = 1 - (me.timer / me.maxTimer);
+
+    // Draw mine image briefly at the start, then fade
+    if (me.timer > me.maxTimer - 30) {
+      const mineAlpha = Math.min(1, (me.maxTimer - me.timer + 1) / 5);
+      const mineScale = 1 + progress * 0.5;
+      const ms = me.mineSize * mineScale;
+      ctx.save();
+      ctx.globalAlpha = mineAlpha * (1 - progress * 2);
+      if (ctx.globalAlpha > 0) {
+        ctx.drawImage(images.mine, me.x - ms/2, me.y - ms/2, ms, ms);
+      }
+      ctx.restore();
+    }
+
+    // Draw exclamation mark particles
+    for (const p of me.particles) {
+      if (p.life <= 0) continue;
+      const alpha = (p.life / p.maxLife);
+      const scale = p.scale * (1 + (1 - p.life / p.maxLife) * 2); // zoom out
+      ctx.save();
+      ctx.translate(me.x + p.x, me.y + p.y);
+      ctx.rotate(p.rot * (1 - p.life / p.maxLife) * 4);
+      ctx.globalAlpha = alpha;
+      ctx.font = Math.floor(14 * scale) + 'px "Press Start 2P", monospace';
+      ctx.fillStyle = '#000';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('!', 2, 2);
+      ctx.fillStyle = p.life / p.maxLife > 0.5 ? '#ff4444' : '#ffaa00';
+      ctx.fillText('!', 0, 0);
+      ctx.restore();
+    }
+
+    // "MINE!" text rising and scaling up
+    if (progress < 0.8) {
+      const textProgress = progress / 0.8;
+      const textScale = 1 + textProgress * 2;
+      const textAlpha = 1 - textProgress;
+      const textY = me.y - 40 - textProgress * 60;
+      ctx.save();
+      ctx.globalAlpha = textAlpha;
+      ctx.font = Math.floor(18 * textScale) + 'px "Press Start 2P", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = '#000';
+      ctx.fillText('MINE!', me.x + 3, textY + 3);
+      ctx.fillStyle = textProgress < 0.3 ? '#fff' : textProgress < 0.6 ? '#ff4444' : '#ffaa00';
+      ctx.fillText('MINE!', me.x, textY);
+      ctx.restore();
+    }
+
+    // Big screen flash for mine
+    if (me.timer > me.maxTimer - 5) {
+      ctx.fillStyle = 'rgba(255,100,50,0.25)';
+      ctx.fillRect(0, 0, GAME_W, GAME_H);
+    }
+  }
+
+  drawHUD();
+}
+
+function drawTally() {
+  ctx.drawImage(images.map, 0, 0, GAME_W, GAME_H);
+  ctx.fillStyle = 'rgba(0,0,0,0.8)';
+  ctx.fillRect(0, 0, GAME_W, TOTAL_H);
+
+  drawText('DAY ' + currentDay + ' REPORT', GAME_W/2, 80, 20, '#4ae04a', 'center');
+
+  // Line
+  ctx.fillStyle = '#4ae04a';
+  ctx.fillRect(200, 120, GAME_W - 400, 2);
+
+  const leftX = 250;
+  const rightX = GAME_W - 250;
+
+  // Ships status
+  const delivered = ships.filter(s => s.finished).length;
+  const sunk = ships.filter(s => !s.alive).length;
+  drawText('SHIPS DELIVERED: ' + delivered, leftX, 160, 10, '#aaa', 'left');
+  drawText('SHIPS LOST: ' + sunk, leftX, 185, 10, sunk > 0 ? '#e44' : '#aaa', 'left');
+
+  // Oil stats
+  drawText('OIL DELIVERED:', leftX, 230, 12, '#ccc', 'left');
+  drawText(Math.floor(dayOilDelivered).toLocaleString() + ' BBL', rightX, 230, 12, '#4ae04a', 'right');
+
+  // Revenue animation
+  if (tallyState.phase === 'revenue' || tallyState.phase === 'damages' || tallyState.phase === 'result') {
+    drawText('REVENUE:', leftX, 280, 14, '#fff', 'left');
+    const revColor = '#4ae04a';
+    drawText('+' + formatMoney(tallyState.displayRevenue), rightX, 280, 14, revColor, 'right');
+  }
+
+  // Damages animation
+  if (tallyState.phase === 'damages' || tallyState.phase === 'result') {
+    drawText('OIL LOST:', leftX, 330, 10, '#aaa', 'left');
+    drawText(Math.floor(dayOilLost).toLocaleString() + ' BBL', rightX, 330, 10, '#e44', 'right');
+
+    if (dayBarrelsToCompensate > 0) {
+      drawText('SPILL CLEANUP:', leftX, 355, 10, '#aaa', 'left');
+      drawText(Math.floor(dayBarrelsToCompensate).toLocaleString() + ' BBL', rightX, 355, 10, '#e44', 'right');
+    }
+
+    drawText('ENV DAMAGES:', leftX, 390, 14, '#fff', 'left');
+    const dmgColor = '#e44';
+    drawText('-' + formatMoney(tallyState.displayDamages), rightX, 390, 14, dmgColor, 'right');
+  }
+
+  // Net result
+  if (tallyState.phase === 'result') {
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(200, 440, GAME_W - 400, 2);
+
+    const net = tallyState.revenue - tallyState.damages;
+    const netColor = net >= 0 ? '#4ae04a' : '#e44';
+    drawText('DAY PROFIT:', leftX, 470, 16, '#fff', 'left');
+    drawText(formatMoney(net), rightX, 470, 16, netColor, 'right');
+
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(200, 510, GAME_W - 400, 2);
+
+    drawText('TOTAL BALANCE:', leftX, 540, 16, '#fff', 'left');
+    drawText(formatMoney(totalMoney), rightX, 540, 16, totalMoney >= 0 ? '#4ae04a' : '#e44', 'right');
+
+    if (totalMoney < 0) {
+      if (Math.floor(frameCount / 20) % 2 === 0) {
+        drawText('BANKRUPT!', GAME_W/2, 600, 20, '#e44', 'center');
+      }
+    } else if (currentDay >= CONFIG.totalDays) {
+      drawText('ALL DAYS COMPLETE!', GAME_W/2, 600, 14, '#ff6', 'center');
+    }
+
+    // Continue button
+    if (tallyState.ready) {
+      const bx = GAME_W/2 - 120, by = 660, bw = 240, bh = 44;
+      const blink = Math.floor(frameCount / 20) % 2 === 0;
+      ctx.fillStyle = blink ? '#4ae04a' : '#2a8a2a';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bx, by, bw, bh);
+      drawText('CONTINUE', bx + bw/2, by + 14, 14, '#000', 'center');
+      window._tallyContinueBounds = { x: bx, y: by, w: bw, h: bh };
+    }
+  }
+
+  drawHUD();
+}
+
+function drawGameOver() {
+  ctx.drawImage(images.map, 0, 0, GAME_W, GAME_H);
+  ctx.fillStyle = 'rgba(0,0,0,0.85)';
+  ctx.fillRect(0, 0, GAME_W, TOTAL_H);
+
+  drawText('GAME OVER', GAME_W/2, 200, 40, '#e44', 'center');
+  drawText('YOU WENT BANKRUPT ON DAY ' + currentDay, GAME_W/2, 280, 12, '#aaa', 'center');
+  drawText('FINAL BALANCE: ' + formatMoney(totalMoney), GAME_W/2, 340, 14, '#e44', 'center');
+
+  if (Math.floor(frameCount / 30) % 2 === 0) {
+    drawText('CLICK TO RESTART', GAME_W/2, 500, 12, '#fff', 'center');
+  }
+
+  drawHUD();
+}
+
+function drawVictory() {
+  ctx.drawImage(images.map, 0, 0, GAME_W, GAME_H);
+  ctx.fillStyle = 'rgba(0,0,0,0.8)';
+  ctx.fillRect(0, 0, GAME_W, TOTAL_H);
+
+  // Rainbow title effect
+  const hue = (frameCount * 3) % 360;
+  drawText('VICTORY!', GAME_W/2, 160, 44, `hsl(${hue},80%,60%)`, 'center');
+  drawText('YOU SURVIVED 7 DAYS', GAME_W/2, 240, 14, '#ff6', 'center');
+  drawText('IN THE STRAIT OF HORMUZ', GAME_W/2, 270, 14, '#ff6', 'center');
+
+  drawText('FINAL BALANCE', GAME_W/2, 350, 12, '#aaa', 'center');
+  drawText(formatMoney(totalMoney), GAME_W/2, 390, 24, '#4ae04a', 'center');
+
+  // Rating
+  let rating = '';
+  if (totalMoney > 2000000000) rating = 'OIL BARON';
+  else if (totalMoney > 1000000000) rating = 'TYCOON';
+  else if (totalMoney > 500000000) rating = 'CAPTAIN';
+  else if (totalMoney > 100000000) rating = 'MERCHANT';
+  else rating = 'SURVIVOR';
+
+  drawText('RANK: ' + rating, GAME_W/2, 460, 16, '#ff6', 'center');
+
+  if (Math.floor(frameCount / 30) % 2 === 0) {
+    drawText('CLICK TO PLAY AGAIN', GAME_W/2, 560, 12, '#fff', 'center');
+  }
+
+  drawHUD();
+}
+
+function drawHUD() {
+  // Bottom bar
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(0, GAME_H, GAME_W, HUD_H);
+  ctx.fillStyle = '#333';
+  ctx.fillRect(0, GAME_H, GAME_W, 2);
+
+  // Day
+  drawText('DAY ' + currentDay + '/' + CONFIG.totalDays, 20, GAME_H + 16, 12, '#4ae04a', 'left');
+
+  // Money
+  const moneyColor = totalMoney >= 0 ? '#4ae04a' : '#e44';
+  drawText(formatMoney(totalMoney), GAME_W - 20, GAME_H + 16, 12, moneyColor, 'right');
+}
+
+function drawLoading() {
+  ctx.fillStyle = '#0a0a0a';
+  ctx.fillRect(0, 0, GAME_W, TOTAL_H);
+  drawText('LOADING...', GAME_W/2, TOTAL_H/2, 16, '#4ae04a', 'center');
+}
+
+// ---- Input Handling ----
+function getCanvasCoords(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = GAME_W / rect.width;
+  const scaleY = TOTAL_H / rect.height;
+  return {
+    x: (e.clientX - rect.left) * scaleX,
+    y: (e.clientY - rect.top) * scaleY
+  };
+}
+
+canvas.addEventListener('click', (e) => {
+  const { x, y } = getCanvasCoords(e);
+
+  switch (gameState) {
+    case 'MENU':
+      gameState = 'DAY_ANNOUNCE';
+      currentDay = 1;
+      totalMoney = CONFIG.startingMoney;
+      announceTimer = 0;
+      break;
+
+    case 'DAY_ANNOUNCE':
+      if (announceTimer > 60 && gameState === 'DAY_ANNOUNCE') {
+        gameState = 'SHIP_SELECT';
+        initDay();
+      }
+      break;
+
+    case 'SHIP_SELECT':
+      // Check start button
+      if (window._startBtnBounds) {
+        const b = window._startBtnBounds;
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+          gameState = 'SAILING';
+          startSailing();
+          break;
+        }
+      }
+
+      // Check ship clicks
+      for (const ship of ships) {
+        if (ship._selectBounds) {
+          const b = ship._selectBounds;
+          if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+            if (ship.order >= 0) {
+              // Deselect - remove from order and reorder remaining
+              const oldOrder = ship.order;
+              ship.order = -1;
+              selectedOrder = selectedOrder.filter(s => s !== ship);
+              // Reorder remaining
+              selectedOrder.forEach((s, idx) => s.order = idx);
+            } else {
+              // Select
+              ship.order = selectedOrder.length;
+              selectedOrder.push(ship);
+            }
+            break;
+          }
+        }
+      }
+      break;
+
+    case 'DAY_TALLY':
+      if (tallyState && tallyState.ready && window._tallyContinueBounds) {
+        const b = window._tallyContinueBounds;
+        if (x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h) {
+          window._tallyContinueBounds = null;
+          if (totalMoney < 0) {
+            gameState = 'GAME_OVER';
+          } else if (currentDay >= CONFIG.totalDays) {
+            gameState = 'VICTORY';
+          } else {
+            currentDay++;
+            gameState = 'DAY_ANNOUNCE';
+            announceTimer = 0;
+          }
+        }
+      }
+      break;
+
+    case 'GAME_OVER':
+    case 'VICTORY':
+      // Restart
+      gameState = 'MENU';
+      menuBlinkTimer = 0;
+      break;
+  }
+});
+
+// ---- Main Game Loop ----
+function gameLoop() {
+  frameCount++;
+  ctx.clearRect(0, 0, GAME_W, TOTAL_H);
+
+  switch (gameState) {
+    case 'LOADING':
+      drawLoading();
+      break;
+    case 'MENU':
+      drawMenu();
+      break;
+    case 'DAY_ANNOUNCE':
+      drawDayAnnounce();
+      break;
+    case 'SHIP_SELECT':
+      drawShipSelect();
+      break;
+    case 'SAILING':
+      updateSailing();
+      drawSailing();
+      break;
+    case 'DAY_TALLY':
+      updateTally();
+      drawTally();
+      break;
+    case 'GAME_OVER':
+      drawGameOver();
+      break;
+    case 'VICTORY':
+      drawVictory();
+      break;
+  }
+
+  requestAnimationFrame(gameLoop);
+}
+
+// ---- Init ----
+loadAssets(() => {
+  gameState = 'MENU';
+  gameLoop();
+});
+</script>
+</body>
+</html>
